@@ -19,6 +19,20 @@ class TaskService(BaseModuleService):
     ACTION_RULES = {"提交任务": "已确认", "提交确认": "待确认", "撤回记录": "已撤回"}
     NEGATIVE_ACTIONS = ["撤回记录"]
 
+    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+        entry, message = super().run_action(entry_id, action)
+        if entry is None or action != "提交任务":
+            return entry, message
+        from app.services import admission
+
+        ruleset = admission.task_ruleset(entry)
+        # 只有仍可受理的规则集才出具受理回执；撤回后的确认不产生开办资格。
+        if ruleset is not None and not admission.is_withdrawn(ruleset):
+            admission.ensure_receipt(
+                entry, ruleset, node=str(entry.get("负责人") or "system")
+            )
+        return entry, message
+
     def pipeline_snapshot(self, task_id: int) -> dict[str, Any]:
         """返回一个任务的全管道快照：进度、报告、异常等。"""
         entry = store.find(self.MODULE, task_id)
@@ -39,6 +53,15 @@ class TaskService(BaseModuleService):
         quarantines = [
             q for q in store.rows("quarantine") if str(q.get("任务编号")) == str(task_id)
         ]
+        from app.services import admission
+
+        ruleset = admission.task_ruleset(entry)
+        receipt = admission.latest_receipt(entry)
+        corrections = [
+            row
+            for row in store.rows("correction")
+            if str(row.get("任务编号")) == str(task_id) and row.get("status") != "已撤回"
+        ]
         return {
             "task": entry,
             "claims": claims,
@@ -47,6 +70,12 @@ class TaskService(BaseModuleService):
             "anomalies": anomalies,
             "progress": progress,
             "quarantines": quarantines,
+            # 上轮校验回执与实际开办结果；凭撤回回执可核对是原执行继续还是未开办。
+            "receipt": receipt,
+            "last_receipt": receipt,
+            "withdrawal_receipt": admission.withdrawal_receipt(ruleset),
+            "corrections": corrections,
+            "run": admission.run_summary(entry, ruleset),
             "found": True,
         }
 

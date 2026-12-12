@@ -4,12 +4,20 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Body, Query
 
 from app.schemas import ActionResult
-from app.services import service_for
+from app.services import admission, service_for
 
 router = APIRouter(prefix="/api/pipeline", tags=["校验管道"])
+
+
+def merged(body: dict[str, Any] | None, **params: Any) -> dict[str, Any]:
+    """合并查询参数与可选 JSON 请求体，正文优先。"""
+    values = {key: value for key, value in params.items() if value not in (None, "")}
+    if body:
+        values.update({key: value for key, value in body.items() if value is not None})
+    return values
 
 
 @router.post("/run-task")
@@ -20,8 +28,11 @@ def run_task(
 ) -> ActionResult:
     """
     提交校验任务并执行完整管道：
-    task(提交) → claim(租约) → rule(逐条执行) → report(报告) → anomaly(异常记录)
+    task(提交) → receipt(受理回执) → claim(租约) → rule(逐条执行) → report(报告) → anomaly(异常记录)
     失败任务记录后可在 /retry-task 重试。
+
+    准入先于一切写入：规则集已撤回时直接拒绝，不创建任务、不分配租约、
+    不生成报告；已交付的历史报告仍按原编号复核。
     """
     task_svc = service_for("task")
     claim_svc = service_for("claim")
@@ -33,6 +44,27 @@ def run_task(
     retry_svc = service_for("retry")
 
     import time
+
+    # 0. 准入：规则集已撤回时不创建任何记录。
+    gate = admission.ruleset_admission(ruleset_id)
+    if not gate.get("found"):
+        return ActionResult(ok=False, message=gate.get("message") or f"规则集 {ruleset_id} 不存在")
+    if not gate.get("admitted"):
+        return ActionResult(
+            ok=False,
+            message=gate.get("message") or "规则集当前不予受理",
+            entry={
+                "admission": {
+                    "admitted": False,
+                    "reason": gate.get("reason"),
+                    "ruleset_id": ruleset_id,
+                    "ruleset_status": gate.get("status"),
+                    "withdrawal_receipt": gate.get("withdrawal_receipt"),
+                },
+                "prior_runs": gate.get("prior_runs", []),
+            },
+        )
+
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
 
     # 1. task：提交校验任务
@@ -53,13 +85,22 @@ def run_task(
     # 确认任务
     task_svc.run_action(task_id, "提交任务")
 
+    # 受理回执：留下这一轮确已受理、后续可按回执核对的历史。
+    acceptance = admission.ensure_receipt(
+        admission.find_task(task_id), gate.get("ruleset"), node=node
+    )
+
     # 阶段 1
     progress_svc.update_pipeline_progress(task_ref, "task_submitted", 1, 5)
 
     # 2. claim：分配执行租约
     lease = claim_svc.acquire_lease(task_ref, node)
     if not lease.get("ok"):
-        return ActionResult(ok=False, message=f"租约分配失败: {lease.get('message')}")
+        return ActionResult(
+            ok=False,
+            message=f"租约分配失败: {lease.get('message')}",
+            entry={"admission": lease.get("admission"), "receipt": acceptance},
+        )
 
     # 阶段 2
     progress_svc.update_pipeline_progress(task_ref, "claim_acquired", 2, 5)
@@ -116,8 +157,141 @@ def run_task(
             "anomalies": anomaly_result.get("count", 0),
             "retry_hint": retry_hint,
             "lease": lease,
+            "receipt": admission.latest_receipt(admission.find_task(task_id)),
         },
     )
+
+
+@router.get("/admission")
+def ruleset_admission(
+    ruleset_id: int = Query(..., ge=1, description="规则集ID"),
+) -> ActionResult:
+    """规则集准入状态：是否仍受理新校验、撤回回执、上轮校验历史。"""
+    result = admission.ruleset_admission(ruleset_id)
+    return ActionResult(
+        ok=bool(result.get("found")),
+        message=result.get("message") or "查询完成",
+        entry=result,
+    )
+
+
+@router.get("/receipt")
+def receipt(
+    task_id: str | None = Query(default=None, description="任务ID或登记编号"),
+    reference: str | None = Query(default=None, description="任务ID或登记编号"),
+) -> ActionResult:
+    """查询上轮校验回执，并与实际开办结果互相核对。"""
+    task_ref = task_id or reference
+    if not task_ref:
+        return ActionResult(ok=False, message="需要提供 task_id 或 reference")
+    svc = service_for("receipt")
+    result = svc.cross_check(task_ref)
+    if not result.get("found"):
+        return ActionResult(ok=False, message=f"任务 {task_ref} 不存在", entry=result)
+    receipt_entry = result.get("summary", {}).get("receipt")
+    return ActionResult(
+        ok=True,
+        message="回执查询成功" if receipt_entry else "该任务没有受理回执",
+        entry=result,
+    )
+
+
+@router.get("/receipts")
+def receipts(
+    ruleset_id: int = Query(..., ge=1, description="规则集ID"),
+) -> ActionResult:
+    """按规则集查询全部上轮校验回执，供值班员凭撤回回执核对历史。"""
+    result = admission.ruleset_admission(ruleset_id)
+    if not result.get("found"):
+        return ActionResult(ok=False, message=f"规则集 {ruleset_id} 不存在")
+    return ActionResult(
+        ok=True,
+        message="上轮校验回执",
+        entry={
+            "ruleset_id": ruleset_id,
+            "withdrawal_receipt": result.get("withdrawal_receipt"),
+            "receipts": admission.receipts_for_ruleset(ruleset_id),
+            "prior_runs": result.get("prior_runs", []),
+        },
+    )
+
+
+@router.post("/return-pending")
+def return_pending(
+    task_id: str | None = Query(default=None, description="任务ID或登记编号"),
+    reason: str = Query(default="", description="退回原因"),
+    body: dict[str, Any] | None = Body(default=None),
+) -> ActionResult:
+    """把尚处于待开办的请求退回；已实际开办的运行不在退回范围。"""
+    values = merged(body, task_id=task_id, reason=reason)
+    task_ref = values.get("task_id") or values.get("reference")
+    if not task_ref:
+        return ActionResult(ok=False, message="需要提供 task_id")
+    result = service_for("claim").return_pending(task_ref, values.get("reason", ""))
+    return ActionResult(
+        ok=bool(result.get("ok")),
+        message=result.get("message", ""),
+        entry=result,
+    )
+
+
+@router.post("/corrections")
+def submit_correction(
+    task_id: str | None = Query(default=None, description="原执行任务ID或登记编号"),
+    withdrawal_receipt: str | None = Query(default=None, description="撤回回执编号"),
+    material: str = Query(default="", description="迟到校验依据/勘误材料"),
+    basis: str = Query(default="", description="勘误依据说明"),
+    field_name: str = Query(default="", description="涉及字段"),
+    row_number: str = Query(default="", description="涉及行号"),
+    reviewer: str = Query(default="reviewer", description="复核员"),
+    remark: str = Query(default="", description="备注"),
+    body: dict[str, Any] | None = Body(default=None),
+) -> ActionResult:
+    """凭撤回回执提交材料勘误：作为独立更正受理，不覆盖原报告；重复补件返回原更正号。"""
+    values = merged(
+        body,
+        task_id=task_id,
+        withdrawal_receipt=withdrawal_receipt,
+        material=material,
+        basis=basis,
+        field_name=field_name,
+        row_number=row_number,
+        reviewer=reviewer,
+        remark=remark,
+    )
+    task_ref = values.get("task_id") or values.get("reference")
+    if not task_ref:
+        return ActionResult(ok=False, message="需要提供 task_id 或 reference")
+    result = service_for("correction").submit(
+        task_ref,
+        withdrawal_receipt=values.get("withdrawal_receipt"),
+        material=values.get("material", ""),
+        basis=values.get("basis", ""),
+        field_name=values.get("field_name", ""),
+        row_number=values.get("row_number", ""),
+        reviewer=values.get("reviewer", "reviewer"),
+        remark=values.get("remark", ""),
+    )
+    return ActionResult(
+        ok=bool(result.get("ok")),
+        message=result.get("message", ""),
+        entry=result,
+    )
+
+
+@router.get("/corrections")
+def list_corrections(
+    report_id: int | None = Query(default=None, description="按报告ID筛选"),
+    task_id: str | None = Query(default=None, description="按任务ID筛选"),
+) -> ActionResult:
+    """当前可复核的更正明细；原报告内容保持不变。"""
+    svc = service_for("correction")
+    rows = list(svc.list_entries(size=1_000_000)[0])
+    if report_id is not None:
+        rows = [row for row in rows if str(row.get("报告编号")) == str(report_id)]
+    if task_id is not None:
+        rows = [row for row in rows if str(row.get("任务编号")) == str(task_id)]
+    return ActionResult(ok=True, message="更正明细", entry={"items": rows, "total": len(rows)})
 
 
 @router.get("/task-status")
@@ -161,8 +335,14 @@ def retry_task(
             entry={"quarantine": iso, "retry_info": retry_info},
         )
 
-    # 重新分配租约
+    # 重新分配租约（准入与首次开办一致：撤回后无受理资格的任务不得续租）
     lease = claim_svc.acquire_lease(task_ref, node)
+    if not lease.get("ok"):
+        return ActionResult(
+            ok=False,
+            message=f"租约分配失败: {lease.get('message')}",
+            entry={"admission": lease.get("admission"), "retry_info": retry_info},
+        )
     progress_svc.update_pipeline_progress(
         task_ref, "retrying", retry_info.get("retry_count", 0) + 1, 5,
     )

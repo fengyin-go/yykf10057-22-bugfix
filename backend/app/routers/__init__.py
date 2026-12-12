@@ -3,4 +3,4 @@ from __future__ import annotations
 
 from app.routers import resource, pipeline
 
-ROUTERS = [resource, pipeline]
+ROUTERS = [pipeline, resource]

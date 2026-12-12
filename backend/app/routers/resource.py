@@ -9,13 +9,32 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
 from app.schemas import ActionPayload, ActionResult, EntryPayload, PageResult
-from app.services import service_for
+from app.services import SERVICES, service_for
 
 router = APIRouter(prefix="/api", tags=["业务资源"])
 
+# 业务侧常用中文实体名，映射到模块 key，便于用领域语言直接查询。
+MODULE_ALIASES = {
+    "校验任务": "task",
+    "执行租约": "claim",
+    "校验报告": "report",
+    "规则集": "ruleset",
+    "校验规则": "rule",
+    "校验回执": "receipt",
+    "材料勘误": "correction",
+    "更正记录": "correction",
+    "异常明细": "anomaly",
+}
+
+
+def resolve_module(module: str) -> str:
+    if module in SERVICES:
+        return module
+    return MODULE_ALIASES.get(module, module)
+
 
 def require_service(module: str):
-    service = service_for(module)
+    service = service_for(resolve_module(module))
     if service is None:
         raise HTTPException(status_code=404, detail=f"未知业务模块：{module}")
     return service
@@ -85,6 +104,11 @@ def get_entry(module: str, entry_id: int) -> dict[str, Any]:
 @router.post("/{module}", response_model=ActionResult)
 def create_entry(module: str, payload: EntryPayload) -> ActionResult:
     service = require_service(module)
+    key = resolve_module(module)
+    if key == "receipt":
+        return ActionResult(ok=False, message="校验回执由受理准入出具，不能直接登记")
+    if key == "correction":
+        return ActionResult(ok=False, message="材料勘误请使用 POST /api/pipeline/corrections")
     entry, missing = service.create_entry(payload.values)
     if missing:
         return ActionResult(ok=False, message=f"缺少必填字段：{'、'.join(missing)}")

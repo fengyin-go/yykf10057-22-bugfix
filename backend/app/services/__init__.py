@@ -17,6 +17,8 @@ from app.services.window import WindowService
 from app.services.batch import BatchService
 from app.services.retention import RetentionService
 from app.services.quality import QualityService
+from app.services.receipt import ReceiptService
+from app.services.correction import CorrectionService
 from app.services.audit import AuditService
 from app.services.notice import NoticeService
 from app.services.handover import HandoverService
@@ -39,6 +41,8 @@ SERVICES: dict[str, BaseModuleService] = {
     "batch": BatchService(),
     "retention": RetentionService(),
     "quality": QualityService(),
+    "receipt": ReceiptService(),
+    "correction": CorrectionService(),
     "audit": AuditService(),
     "notice": NoticeService(),
     "handover": HandoverService(),
